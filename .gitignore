@@ -1,0 +1,9 @@
+
+__pycache__/
+*.pyc
+venv/
+.venv/
+.env
+*.log
+registration_uploads/*
+WebApp/App_Data/PersonReferencePhotos/*
