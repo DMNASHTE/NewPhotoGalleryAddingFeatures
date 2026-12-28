@@ -4,7 +4,7 @@ using SmartPhotoGallery;
 using System;
 using System.Configuration;
 using System.Data;
-using System.IO;
+using System.Globalization;
 using System.Text;
 using System.Web;
 
@@ -14,7 +14,7 @@ public partial class Default : System.Web.UI.Page
     {
         get
         {
-            System.Configuration.ConnectionStringSettings settings =
+            ConnectionStringSettings settings =
                 ConfigurationManager.ConnectionStrings["PhotoGalleryDb"];
 
             if (settings == null)
@@ -62,21 +62,19 @@ public partial class Default : System.Web.UI.Page
 
         using (MySqlConnection con =
             new MySqlConnection(ConnectionString))
+        using (MySqlCommand cmd = new MySqlCommand(query, con))
         {
-            using (MySqlCommand cmd = new MySqlCommand(query, con))
+            con.Open();
+
+            using (MySqlDataReader reader = cmd.ExecuteReader())
             {
-                con.Open();
-
-                using (MySqlDataReader reader = cmd.ExecuteReader())
+                while (reader.Read())
                 {
-                    while (reader.Read())
-                    {
-                        string year = reader["event_year"].ToString();
+                    string year = reader["event_year"].ToString();
 
-                        ddlYear.Items.Add(
-                            new System.Web.UI.WebControls.ListItem(
-                                year, year));
-                    }
+                    ddlYear.Items.Add(
+                        new System.Web.UI.WebControls.ListItem(
+                            year, year));
                 }
             }
         }
@@ -91,7 +89,8 @@ public partial class Default : System.Web.UI.Page
         ddlMonth.Items.Add(
             new System.Web.UI.WebControls.ListItem("All Months", "0"));
 
-        string[] months = {
+        string[] months =
+        {
             "January", "February", "March", "April",
             "May", "June", "July", "August",
             "September", "October", "November", "December"
@@ -105,44 +104,38 @@ public partial class Default : System.Web.UI.Page
         }
     }
 
-    // SEARCH BUTTON
+    // GET THE FIRST EIGHT CHARACTERS OF THE EVENT FOLDER NAME.
+    // EXAMPLE: 2026/10092026 AnnualFunction
+    // RESULT: 10092026
 
-    protected void btnSearch_Click(object sender, EventArgs e)
+    private string GetEventFolderDateSql()
     {
-        try
-        {
-            pnlEvents.Visible = false;
-            pnlPersonPhotos.Visible = false;
+        return @"
+            LEFT(
+                SUBSTRING_INDEX(
+                    REPLACE(e.event_path, CHAR(92), '/'),
+                    '/',
+                    -1
+                ),
+                8
+            )";
+    }
 
-            rptEvents.DataSource = null;
-            rptEvents.DataBind();
+    // GET MONTH NUMBER FROM EVENT FOLDER DATE
 
-            rptPersonPhotos.DataSource = null;
-            rptPersonPhotos.DataBind();
-
-            lblMessage.CssClass = "message";
-            lblMessage.Text = "";
-
-            string personName = txtPerson.Text.Trim();
-            string designation = txtDesignation.Text.Trim();
-
-            // If person name or designation is entered,
-            // search all matching photos.
-            if (!string.IsNullOrEmpty(personName) ||
-                !string.IsNullOrEmpty(designation))
-            {
-                SearchPersonPhotos();
-            }
-            else
-            {
-                // Otherwise, show event cards with first photo.
-                SearchEvents();
-            }
-        }
-        catch (Exception ex)
-        {
-            ShowError(ex);
-        }
+    private string GetEventMonthSql()
+    {
+        return @"
+            CASE
+                WHEN " + GetEventFolderDateSql() + @" REGEXP '^[0-9]{8}$'
+                THEN MONTH(
+                    STR_TO_DATE(
+                        " + GetEventFolderDateSql() + @",
+                        '%d%m%Y'
+                    )
+                )
+                ELSE NULL
+            END AS event_month";
     }
 
     // COMMON EVENT FILTERS
@@ -156,26 +149,39 @@ public partial class Default : System.Web.UI.Page
 
         string eventName = txtEvent.Text.Trim();
 
+        // YEAR FILTER
+
         if (year > 0)
         {
             query.Append(" AND e.event_year = @year ");
+
             cmd.Parameters.AddWithValue("@year", year);
         }
+
+        // EVENT NAME FILTER
 
         if (!string.IsNullOrEmpty(eventName))
         {
             query.Append(" AND e.event_name LIKE @event ");
+
             cmd.Parameters.AddWithValue(
                 "@event", "%" + eventName + "%");
         }
 
+        // MONTH FILTER USING ORIGINAL EVENT FOLDER DATE
+
         if (month > 0)
         {
+            string folderDate = GetEventFolderDateSql();
+
             query.Append(@"
-                AND e.event_name REGEXP '^[0-9]{8}([[:space:]]|$)'
+                AND " + folderDate + @" REGEXP '^[0-9]{8}$'
 
                 AND MONTH(
-                    STR_TO_DATE(LEFT(e.event_name, 8), '%d%m%Y')
+                    STR_TO_DATE(
+                        " + folderDate + @",
+                        '%d%m%Y'
+                    )
                 ) = @month
             ");
 
@@ -183,8 +189,8 @@ public partial class Default : System.Web.UI.Page
         }
     }
 
-    // YEAR / EVENT / MONTH SEARCH
-    // SHOW ONLY FIRST PHOTO OF EACH EVENT
+    // SEARCH EVENTS
+    // SHOW FIRST PHOTO OF EACH EVENT
 
     private void SearchEvents()
     {
@@ -199,14 +205,11 @@ public partial class Default : System.Web.UI.Page
                 e.event_name,
                 p.photo_name,
                 p.photo_path,
+        ");
 
-                CASE
-                    WHEN e.event_name REGEXP '^[0-9]{8}([[:space:]]|$)'
-                    THEN MONTH(
-                        STR_TO_DATE(LEFT(e.event_name, 8), '%d%m%Y')
-                    )
-                    ELSE NULL
-                END AS event_month
+        query.Append(GetEventMonthSql());
+
+        query.Append(@"
 
             FROM gallery_events e
 
@@ -222,24 +225,22 @@ public partial class Default : System.Web.UI.Page
 
         using (MySqlConnection con =
             new MySqlConnection(ConnectionString))
+        using (MySqlCommand cmd =
+            new MySqlCommand("", con))
         {
-            using (MySqlCommand cmd =
-                new MySqlCommand("", con))
+            AddEventFilters(query, cmd);
+
+            query.Append(@"
+                ORDER BY e.event_year DESC, e.event_name
+                LIMIT 500
+            ");
+
+            cmd.CommandText = query.ToString();
+
+            using (MySqlDataAdapter adapter =
+                new MySqlDataAdapter(cmd))
             {
-                AddEventFilters(query, cmd);
-
-                query.Append(@"
-                    ORDER BY e.event_year DESC, e.event_name
-                    LIMIT 500
-                ");
-
-                cmd.CommandText = query.ToString();
-
-                using (MySqlDataAdapter adapter =
-                    new MySqlDataAdapter(cmd))
-                {
-                    adapter.Fill(dt);
-                }
+                adapter.Fill(dt);
             }
         }
 
@@ -279,14 +280,11 @@ public partial class Default : System.Web.UI.Page
                 p.photo_path,
                 e.event_name,
                 e.event_year,
+        ");
 
-                CASE
-                    WHEN e.event_name REGEXP '^[0-9]{8}([[:space:]]|$)'
-                    THEN MONTH(
-                        STR_TO_DATE(LEFT(e.event_name, 8), '%d%m%Y')
-                    )
-                    ELSE NULL
-                END AS event_month
+        query.Append(GetEventMonthSql());
+
+        query.Append(@"
 
             FROM gallery_photos p
 
@@ -298,62 +296,71 @@ public partial class Default : System.Web.UI.Page
 
         using (MySqlConnection con =
             new MySqlConnection(ConnectionString))
+        using (MySqlCommand cmd =
+            new MySqlCommand("", con))
         {
-            using (MySqlCommand cmd =
-                new MySqlCommand("", con))
+            // APPLY YEAR, EVENT AND MONTH FILTERS
+
+            AddEventFilters(query, cmd);
+
+            // PERSON FACE MATCH FILTER
+
+            query.Append(@"
+                AND EXISTS
+                (
+                    SELECT 1
+
+                    FROM gallery_face_matches fm
+
+                    INNER JOIN gallery_people gp
+                        ON fm.person_id = gp.person_id
+
+                    WHERE fm.photo_id = p.photo_id
+                    AND gp.is_active = 1
+            ");
+
+            string personName = txtPerson.Text.Trim();
+            string designation = txtDesignation.Text.Trim();
+
+            // PERSON NAME FILTER
+
+            if (!string.IsNullOrEmpty(personName))
             {
-                // Apply year, event and month filters too.
-                AddEventFilters(query, cmd);
+                query.Append(
+                    " AND gp.person_name LIKE @person ");
 
-                query.Append(@"
-                    AND EXISTS
-                    (
-                        SELECT 1
+                cmd.Parameters.AddWithValue(
+                    "@person", "%" + personName + "%");
+            }
 
-                        FROM gallery_face_matches fm
+            // DESIGNATION FILTER
 
-                        INNER JOIN gallery_people gp
-                            ON fm.person_id = gp.person_id
+            if (!string.IsNullOrEmpty(designation))
+            {
+                query.Append(
+                    " AND gp.designation LIKE @designation ");
 
-                        WHERE fm.photo_id = p.photo_id
-                        AND gp.is_active = 1
-                ");
+                cmd.Parameters.AddWithValue(
+                    "@designation", "%" + designation + "%");
+            }
 
-                string personName = txtPerson.Text.Trim();
-                string designation = txtDesignation.Text.Trim();
+            query.Append(" ) ");
 
-                if (!string.IsNullOrEmpty(personName))
-                {
-                    query.Append(
-                        " AND gp.person_name LIKE @person ");
+            query.Append(@"
+                ORDER BY
+                    e.event_year DESC,
+                    e.event_name,
+                    p.photo_name
 
-                    cmd.Parameters.AddWithValue(
-                        "@person", "%" + personName + "%");
-                }
+                LIMIT 1000
+            ");
 
-                if (!string.IsNullOrEmpty(designation))
-                {
-                    query.Append(
-                        " AND gp.designation LIKE @designation ");
+            cmd.CommandText = query.ToString();
 
-                    cmd.Parameters.AddWithValue(
-                        "@designation", "%" + designation + "%");
-                }
-
-                query.Append(" ) ");
-
-                query.Append(@"
-                    ORDER BY e.event_year DESC, e.event_name, p.photo_name
-                    LIMIT 1000
-                ");
-
-                cmd.CommandText = query.ToString();
-
-                using (MySqlDataAdapter adapter =
-                    new MySqlDataAdapter(cmd))
-                {
-                    adapter.Fill(dt);
-                }
+            using (MySqlDataAdapter adapter =
+                new MySqlDataAdapter(cmd))
+            {
+                adapter.Fill(dt);
             }
         }
 
@@ -378,7 +385,7 @@ public partial class Default : System.Web.UI.Page
         }
     }
 
-    // ADD IMAGE URL AND MONTH NAME TO RESULTS
+    // PREPARE PHOTO URL, MONTH NAME AND GALLERY URL
 
     private void PrepareResultData(DataTable dt)
     {
@@ -399,20 +406,28 @@ public partial class Default : System.Web.UI.Page
 
         foreach (DataRow row in dt.Rows)
         {
+            // PHOTO URL
+
             row["PhotoUrl"] =
                 GetPhotoUrl(row["photo_path"].ToString());
 
+            // MONTH NAME
+
             if (row["event_month"] != DBNull.Value)
             {
-                int month = Convert.ToInt32(row["event_month"]);
+                int month =
+                    Convert.ToInt32(row["event_month"]);
 
                 row["MonthName"] =
-                    new DateTime(2000, month, 1).ToString("MMMM");
+                    new DateTime(2000, month, 1)
+                    .ToString("MMMM", CultureInfo.InvariantCulture);
             }
             else
             {
                 row["MonthName"] = "Not available";
             }
+
+            // EVENT GALLERY URL
 
             if (dt.Columns.Contains("event_id"))
             {
@@ -425,15 +440,56 @@ public partial class Default : System.Web.UI.Page
         }
     }
 
-    // CONVERT PHYSICAL PHOTO PATH INTO BROWSER URL
+    // CONVERT RELATIVE PHOTO PATH INTO BROWSER URL
 
     private string GetPhotoUrl(string relativePhotoPath)
     {
         if (String.IsNullOrWhiteSpace(relativePhotoPath))
+        {
             return "";
+        }
 
         return PhotoUrl.Build(relativePhotoPath.Trim());
     }
+
+
+
+
+
+    // SEARCH BUTTON
+    protected void btnSearch_Click(object sender, EventArgs e)
+    {
+        try
+        {
+            // Hide previous results before displaying new results
+            pnlEvents.Visible = false;
+            pnlPersonPhotos.Visible = false;
+
+            lblMessage.CssClass = "message";
+
+            string personName = txtPerson.Text.Trim();
+            string designation = txtDesignation.Text.Trim();
+
+            // If person name or designation is entered,
+            // search photos using registered face matches.
+            if (!String.IsNullOrEmpty(personName) ||
+                !String.IsNullOrEmpty(designation))
+            {
+                SearchPersonPhotos();
+            }
+            else
+            {
+                // Otherwise search events using year,
+                // event name and month filters.
+                SearchEvents();
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowError(ex);
+        }
+    }
+
     // RESET BUTTON
 
     protected void btnReset_Click(object sender, EventArgs e)
@@ -455,6 +511,7 @@ public partial class Default : System.Web.UI.Page
         pnlPersonPhotos.Visible = false;
 
         lblMessage.CssClass = "message";
+
         lblMessage.Text =
             "Filters cleared. Select your search filters.";
     }
